@@ -45,7 +45,11 @@ public class TrajectoryPlanner : MonoBehaviour
     [SerializeField]
     GameObject m_Printer;
     public GameObject Printer { get => m_Printer; set => m_Printer = value; }
-
+[SerializeField]
+GameObject m_BoxObstacle;
+public GameObject BoxObstacle { get => m_BoxObstacle; set => m_BoxObstacle = value; }
+[SerializeField]
+ConveyorBelt m_ObstacleConveyor;
 
     // Assures that the gripper is always positioned above the m_Target cube before grasping.
     readonly Quaternion m_PickOrientation = Quaternion.Euler(180, 180, 0);
@@ -101,6 +105,63 @@ public class TrajectoryPlanner : MonoBehaviour
             Debug.LogError("Some gripper articulation bodies are missing. Please check the hierarchy.");
         }
     }
+    void DropTarget()
+{
+    // 1️⃣ Detach from gripper
+    m_Target.transform.SetParent(null, true);
+
+    // 2️⃣ Re-enable physics
+    Rigidbody rb = m_Target.GetComponent<Rigidbody>();
+    if (rb != null)
+    {
+        rb.isKinematic = false;
+        rb.detectCollisions = true;
+    }
+}
+
+void AttachTargetWhenClosed()
+{
+    Transform leftFinger = m_UR10e.transform.Find(
+        "base_link/base_link_inertia/shoulder_link/upper_arm_link/forearm_link/" +
+        "wrist_1_link/wrist_2_link/wrist_3_link/onrobot_rg2_base_link/" +
+        "left_outer_knuckle/left_inner_finger"
+    );
+
+    Transform rightFinger = m_UR10e.transform.Find(
+        "base_link/base_link_inertia/shoulder_link/upper_arm_link/forearm_link/" +
+        "wrist_1_link/wrist_2_link/wrist_3_link/onrobot_rg2_base_link/" +
+        "right_outer_knuckle/right_inner_finger"
+    );
+
+    if (leftFinger == null || rightFinger == null)
+    {
+        Debug.LogError("RG2 finger transforms not found!");
+        return;
+    }
+
+    // 1️⃣ Tính midpoint GIỮA 2 NGÓN
+    Vector3 graspPoint = (leftFinger.position + rightFinger.position) * 0.5f;
+    Quaternion graspRotation = leftFinger.rotation;
+
+    // 2️⃣ Đặt target đúng vị trí kẹp
+    m_Target.transform.position = graspPoint;
+    m_Target.transform.rotation = graspRotation;
+
+    // 3️⃣ Gán parent vào base gripper (để đi theo)
+    Transform gripperBase = leftFinger.parent.parent; // onrobot_rg2_base_link
+    m_Target.transform.SetParent(gripperBase, true);
+
+    // 4️⃣ Tắt physics
+    Rigidbody rb = m_Target.GetComponent<Rigidbody>();
+    if (rb != null)
+    {
+        rb.isKinematic = true;
+        rb.detectCollisions = false;
+    }
+}
+
+
+
 
     /// <summary>
     ///     Close the gripper
@@ -144,32 +205,36 @@ public class TrajectoryPlanner : MonoBehaviour
     ///     Call the MoverService using the ROSConnection and if a trajectory is successfully planned,
     ///     execute the trajectories in a coroutine.
     /// </summary>
-    public void PublishJoints()
+public void PublishJoints()
+{
+
+    // 2️⃣ PUBLISH COLLISION (KHI ĐÃ ĐỨNG YÊN)
+    PublishTableMesh();
+    PublishPrinterMesh();
+    PublishBoxObstacle();
+
+    // 3️⃣ GỌI MOVEIT PLANNER
+    var request = new MoverServiceRequest();
+    request.joints_input = CurrentJointConfig();
+
+    request.pick_pose = new PoseMsg
     {
-        // Publish the table mesh at the start
-        PublishTableMesh();
-        // Publish the printer mesh at the start
-        PublishPrinterMesh();
+        position = (m_Target.transform.position + m_PickPoseOffset).To<FLU>(),
+        orientation = Quaternion.Euler(180, m_Target.transform.eulerAngles.y, 0).To<FLU>()
+    };
 
-        var request = new MoverServiceRequest();
-        request.joints_input = CurrentJointConfig();
+    request.place_pose = new PoseMsg
+    {
+        position = (m_TargetPlacement.transform.position + m_PickPoseOffset).To<FLU>(),
+        orientation = m_PickOrientation.To<FLU>()
+    };
 
-        // Pick Pose
-        request.pick_pose = new PoseMsg
-        {
-            position = (m_Target.transform.position + m_PickPoseOffset).To<FLU>(),
-            orientation = Quaternion.Euler(180, m_Target.transform.eulerAngles.y, 0).To<FLU>()
-        };
+    m_Ros.SendServiceMessage<MoverServiceResponse>(
+        m_RosServiceName, request, TrajectoryResponse);
+      Debug.Log("Obstacle running before plan? " + m_ObstacleConveyor.isRunning);
 
-        // Place Pose
-        request.place_pose = new PoseMsg
-        {
-            position = (m_TargetPlacement.transform.position + m_PickPoseOffset).To<FLU>(),
-            orientation = m_PickOrientation.To<FLU>()
-        };
+}
 
-        m_Ros.SendServiceMessage<MoverServiceResponse>(m_RosServiceName, request, TrajectoryResponse);
-    }
 
     void TrajectoryResponse(MoverServiceResponse response)
     {
@@ -195,45 +260,60 @@ public class TrajectoryPlanner : MonoBehaviour
     /// </summary>
     /// <param name="response"> MoverServiceResponse received from ur10e_rg2_moveit mover service running in ROS</param>
     /// <returns></returns>
-    IEnumerator ExecuteTrajectories(MoverServiceResponse response)
+IEnumerator ExecuteTrajectories(MoverServiceResponse response)
+{
+    if (response.trajectories == null)
+        yield break;
+
+    // For every trajectory plan returned
+    for (var poseIndex = 0; poseIndex < response.trajectories.Length; poseIndex++)
     {
-        if (response.trajectories != null)
+        // For every robot pose in trajectory plan
+        foreach (var t in response.trajectories[poseIndex].joint_trajectory.points)
         {
-            // For every trajectory plan returned
-            for (var poseIndex = 0; poseIndex < response.trajectories.Length; poseIndex++)
+            var jointPositions = t.positions;
+            var result = jointPositions.Select(r => (float)r * Mathf.Rad2Deg).ToArray();
+
+            // Set the joint values for every joint
+            for (var joint = 0; joint < m_JointArticulationBodies.Length; joint++)
             {
-                // For every robot pose in trajectory plan
-                foreach (var t in response.trajectories[poseIndex].joint_trajectory.points)
-                {
-                    var jointPositions = t.positions;
-                    var result = jointPositions.Select(r => (float)r * Mathf.Rad2Deg).ToArray();
-
-                    // Set the joint values for every joint
-                    for (var joint = 0; joint < m_JointArticulationBodies.Length; joint++)
-                    {
-                        var joint1XDrive = m_JointArticulationBodies[joint].xDrive;
-                        joint1XDrive.target = result[joint];
-                        m_JointArticulationBodies[joint].xDrive = joint1XDrive;
-                    }
-
-                    // Wait for robot to achieve pose for all joint assignments
-                    yield return new WaitForSeconds(k_JointAssignmentWait);
-                }
-
-                // Close the gripper if completed executing the trajectory for the Grasp pose
-                if (poseIndex == (int)Poses.Grasp)
-                {
-                    CloseGripper();
-                }
-
-                // Wait for the robot to achieve the final pose from joint assignment
-                yield return new WaitForSeconds(k_PoseAssignmentWait);
+                var drive = m_JointArticulationBodies[joint].xDrive;
+                drive.target = result[joint];
+                m_JointArticulationBodies[joint].xDrive = drive;
             }
 
-            // All trajectories have been executed, open the gripper to place the target cube
-            OpenGripper();
+            // Wait for robot to achieve pose for all joint assignments
+            yield return new WaitForSeconds(k_JointAssignmentWait);
         }
+
+        // ✅ GRASP PHASE
+        if (poseIndex == (int)Poses.Grasp)
+        {
+            CloseGripper();
+
+            // Wait for fingers to close
+            yield return new WaitForSeconds(0.15f);
+
+            AttachTargetWhenClosed();
+        }
+
+        // ✅ PLACE PHASE
+        if (poseIndex == (int)Poses.Place)
+        {
+            OpenGripper();
+
+            // Wait for fingers to open
+            yield return new WaitForSeconds(0.15f);
+
+            DropTarget();
+        }
+
+        // Wait for the robot to stabilize at this pose
+        yield return new WaitForSeconds(k_PoseAssignmentWait);
     }
+
+}
+
 
     enum Poses
     {
@@ -410,6 +490,62 @@ public class TrajectoryPlanner : MonoBehaviour
         // Publish the CollisionObjectMsg
         m_Ros.Publish("/collision_object", collisionObject);
     }
+void PublishBoxObstacle()
+{
+    if (m_BoxObstacle == null)
+    {
+        Debug.LogWarning("Box obstacle not assigned.");
+        return;
+    }
+
+    // Lấy kích thước box từ Unity scale (BoxCollider là chuẩn nhất)
+    BoxCollider boxCollider = m_BoxObstacle.GetComponent<BoxCollider>();
+    if (boxCollider == null)
+    {
+        Debug.LogError("BoxObstacle must have a BoxCollider.");
+        return;
+    }
+
+    Vector3 size = Vector3.Scale(boxCollider.size, m_BoxObstacle.transform.lossyScale);
+    Vector3 center = m_BoxObstacle.transform.TransformPoint(boxCollider.center);
+
+    // SolidPrimitive BOX
+    SolidPrimitiveMsg box = new SolidPrimitiveMsg
+    {
+        type = SolidPrimitiveMsg.BOX,
+        dimensions = new double[]
+        {
+            size.z,  // X (ROS FLU)
+            size.x,  // Y
+            size.y   // Z
+        }
+    };
+
+    // Pose (Unity → ROS FLU)
+    PoseMsg boxPose = new PoseMsg
+    {
+        position = center.To<FLU>(),
+        orientation = m_BoxObstacle.transform.rotation.To<FLU>()
+    };
+
+    CollisionObjectMsg collisionObject = new CollisionObjectMsg
+    {
+        header = new HeaderMsg
+        {
+            frame_id = "base_link"
+        },
+        id = "box_obstacle",
+        operation = CollisionObjectMsg.ADD,
+        primitives = new SolidPrimitiveMsg[] { box },
+        primitive_poses = new PoseMsg[] { boxPose }
+    };
+
+    Debug.Log($"[BOX] size (Unity): {size}");
+    Debug.Log($"[BOX] pos (Unity): {center}");
+    Debug.Log($"[BOX] pos (ROS): {boxPose.position.x}, {boxPose.position.y}, {boxPose.position.z}");
+
+    m_Ros.Publish(m_TopicName, collisionObject);
+}
 
     void SetGripperPosition(float position)
     {

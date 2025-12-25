@@ -129,12 +129,12 @@ planner_configs:
     max_failures: 5000  # maximum consecutive failure limit. default: 5000
   AITstar:
     type: geometric::AITstar
-    use_k_nearest: 1  # whether to use a k-nearest RGG connection model (1) or an r-disc model (0). Default: 1
-    rewire_factor: 1.001  # rewire factor of the RGG. Valid values: [1.0:0.01:3.0]. Default: 1.001
-    samples_per_batch: 100  # batch size. Valid values: [1:1:1000]. Default: 100
-    use_graph_pruning: 1  # enable graph pruning (1) or not (0). Default: 1
-    find_approximate_solutions: 0  # track approximate solutions (1) or not (0). Default: 0
-    set_max_num_goals: 1  # maximum number of goals sampled from sampleable goal regions. Valid values: [1:1:1000]. Default: 1
+    use_k_nearest: 1  # Use k-nearest RGG connection model
+    rewire_factor: 1.2  # Slightly increase rewire factor for better connectivity
+    samples_per_batch: 500  # Increase batch size for better sampling
+    use_graph_pruning: 1  # Enable graph pruning
+    find_approximate_solutions: 1  # Allow approximate solutions for better convergence
+    set_max_num_goals: 1  # Maximum number of goals sampled
   ABITstar:
     type: geometric::ABITstar
     use_k_nearest: 1  # whether to use a k-nearest RGG connection model (1) or an r-disc model (0). Default: 1

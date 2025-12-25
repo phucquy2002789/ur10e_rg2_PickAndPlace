@@ -21,7 +21,6 @@ from ur10e_rg2_moveit.srv import MoverService, MoverServiceRequest, MoverService
 
 joint_names = ['shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint', 'wrist_1_joint', 'wrist_2_joint', 'wrist_3_joint']
 
-# Between Melodic and Noetic, the return type of plan() changed. moveit_commander has no __version__ variable, so checking the python version as a proxy
 if sys.version_info >= (3, 0):
     def planCompat(plan):
         return plan[1]
@@ -40,9 +39,18 @@ def collision_callback(msg):
         pose = msg.mesh_poses[0]
         rospy.loginfo("Pose: position - x=%f, y=%f, z=%f", pose.position.x, pose.position.y, pose.position.z)
         rospy.loginfo("Pose: orientation - x=%f, y=%f, z=%f, w=%f", pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w)
-   
-def plan_trajectory(move_group, destination_pose, start_joint_angles, max_attempts=100): 
-    for attempt in range(max_attempts):
+
+def plan_trajectory(move_group, destination_pose, start_joint_angles, planning_time_per_try=30.0, max_total_time=180.0):
+    """
+    Plans a trajectory with retries for up to max_total_time.
+    Logs attempts and results for better tracking and debugging.
+    """
+    start_time = rospy.Time.now()
+
+    attempt = 0
+    while (rospy.Time.now() - start_time).to_sec() < max_total_time:
+        attempt += 1
+        rospy.loginfo(f"Starting planning attempt {attempt}...")
         try:
             current_joint_state = JointState()
             current_joint_state.name = joint_names
@@ -52,34 +60,27 @@ def plan_trajectory(move_group, destination_pose, start_joint_angles, max_attemp
             moveit_robot_state.joint_state = current_joint_state
             move_group.set_start_state(moveit_robot_state)
 
-            move_group.set_planner_id("RRT")
-            move_group.set_planning_time(15.0)
+            move_group.set_planner_id("RRTstar")
+            move_group.set_planning_time(planning_time_per_try)
 
             move_group.set_pose_target(destination_pose)
             plan = move_group.plan()
 
+            # Check if plan was successful
             if plan and plan[1].joint_trajectory.points:
+                rospy.loginfo(f"Planning attempt {attempt} succeeded.")
                 return planCompat(plan)
+            else:
+                rospy.logwarn(f"Planning attempt {attempt} failed: No valid trajectory points found.")
+                continue
 
         except Exception as e:
-            rospy.logwarn(f"Planning attempt {attempt + 1} failed: {e}")
+            rospy.logwarn(f"Planning attempt {attempt} failed with exception: {e}")
 
-    raise Exception(f"Trajectory planning failed after {max_attempts} attempts.")
-    
-"""
-    Creates a pick and place plan using the four states below.
-    
-    1. Pre Grasp - position gripper directly above target object
-    2. Grasp - lower gripper so that fingers are on either side of object
-    3. Pick Up - raise gripper back to the pre grasp position
-    4. Place - move gripper to desired placement position
+    # ⛔ HẾT 3 PHÚT → FAIL
+    rospy.logerr(f"Trajectory planning failed after {attempt} attempts, exceeding {max_total_time} seconds retry limit.")
+    raise Exception(f"Trajectory planning failed: exceeded {max_total_time} seconds retry limit")
 
-    Gripper behaviour is handled outside of this trajectory planning.
-        - Gripper close occurs after 'grasp' position has been achieved
-        - Gripper open occurs after 'place' position has been achieved
-
-    https://github.com/ros-planning/moveit/blob/master/moveit_commander/src/moveit_commander/move_group.py
-"""
 def plan_pick_and_place(req):
     response = MoverServiceResponse()
 
@@ -89,15 +90,16 @@ def plan_pick_and_place(req):
     current_robot_joint_configuration = req.joints_input.joints
 
     # Pre grasp - position gripper directly above target object
+    rospy.loginfo("Planning pre-grasp pose...")
     pre_grasp_pose = plan_trajectory(move_group, req.pick_pose, current_robot_joint_configuration)
     
-    # If the trajectory has no points, planning has failed and we return an empty response
     if not pre_grasp_pose.joint_trajectory.points:
         return response
 
     previous_ending_joint_angles = pre_grasp_pose.joint_trajectory.points[-1].positions
 
     # Grasp - lower gripper so that fingers are on either side of object
+    rospy.loginfo("Planning grasp pose...")
     pick_pose = copy.deepcopy(req.pick_pose)
     pick_pose.position.z -= 0.05  # Static value coming from Unity, TODO: pass along with request
     grasp_pose = plan_trajectory(move_group, pick_pose, previous_ending_joint_angles)
@@ -108,6 +110,7 @@ def plan_pick_and_place(req):
     previous_ending_joint_angles = grasp_pose.joint_trajectory.points[-1].positions
 
     # Pick Up - raise gripper back to the pre grasp position
+    rospy.loginfo("Planning pick-up pose...")
     pick_up_pose = plan_trajectory(move_group, req.pick_pose, previous_ending_joint_angles)
     
     if not pick_up_pose.joint_trajectory.points:
@@ -116,6 +119,7 @@ def plan_pick_and_place(req):
     previous_ending_joint_angles = pick_up_pose.joint_trajectory.points[-1].positions
 
     # Place - move gripper to desired placement position
+    rospy.loginfo("Planning place pose...")
     place_pose = plan_trajectory(move_group, req.place_pose, previous_ending_joint_angles)
 
     if not place_pose.joint_trajectory.points:
@@ -147,6 +151,6 @@ def moveit_server():
 
     rospy.spin()
 
-
 if __name__ == "__main__":
     moveit_server()
+
